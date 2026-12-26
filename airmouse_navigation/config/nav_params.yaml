@@ -1,8 +1,8 @@
 obstacle_avoidance_node:
   ros__parameters:
-    stop_distance: 0.48
-    slow_distance: 0.95
-    lane_half_width: 0.28
+    stop_distance: 0.42
+    slow_distance: 0.85
+    lane_half_width: 0.26
     self_filter_range: 0.18
     cruise_speed: 0.28
     turn_rate: 0.45
@@ -18,7 +18,7 @@ mission_manager_node:
     survivor_target: 6
     explore_time_limit: 600.0
     takeoff_time_limit: 35.0
-    return_time_limit: 180.0
+    return_time_limit: 300.0
     land_time_limit: 20.0
     home_radius: 0.50
     odom_timeout: 1.0
@@ -26,7 +26,7 @@ mission_manager_node:
 
 path_planning_node:
   ros__parameters:
-    inflation_radius: 0.30
+    inflation_radius: 0.22
     planning_period: 1.0
     occupied_threshold: 50
     flight_altitude: 1.25
@@ -38,7 +38,7 @@ path_planning_node:
     arena_max_x: 14.45
     arena_min_y: 0.65
     arena_max_y: 15.55
-    use_entrance_override: false
+    use_entrance_override: true
     entrance_trigger_y: 2.75
     entrance_target_x: 0.0
     entrance_target_y: 3.10

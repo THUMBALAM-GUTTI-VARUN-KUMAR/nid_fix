@@ -199,39 +199,20 @@ class OffboardControlNode(Node):
             left = 0.0
             yaw_enu = 0.0
 
-        # 4. Smooth altitude ramp during TAKEOFF; hold target altitude during flight
-        dt = 1.0 / max(self.rate_hz, 5.0)
-        desired_z_ned = -self.target_alt_m if active_flight else (self.cur_z_ned if self.pos_ready else 0.0)
-        if self.mission_state == 'TAKEOFF':
-            climb_rate = self.cmd_vz_up if (cmd_fresh and self.cmd_vz_up > 0.01) else self.max_z_mps
-            step_z = min(climb_rate, self.max_z_mps) * dt
-            if self.current_target_z_ned > desired_z_ned:
-                self.current_target_z_ned = max(desired_z_ned, self.current_target_z_ned - step_z)
-            else:
-                self.current_target_z_ned = desired_z_ned
-        else:
-            self.current_target_z_ned = desired_z_ned
+        # 4. Command target altitude directly during active flight so PX4 lifts off cleanly
+        #    (PX4 MPC_Z_VEL_MAX_UP limits climb speed automatically)
+        target_z_ned = -self.target_alt_m if active_flight else (self.cur_z_ned if self.pos_ready else 0.0)
 
-        # 5. Convert body ENU velocity (forward, left) -> world NED (North, East), holding XY when hovering
+        # 5. Convert body ENU velocity (forward, left) -> world NED (North, East)
+        #    Always keep consistent [nan, nan, z] + [vx, vy, nan] so PX4 never glitches between XY modes
+        right_body = -left
+        vx_ned = fwd * math.cos(self.yaw_ned) - right_body * math.sin(self.yaw_ned)
+        vy_ned = fwd * math.sin(self.yaw_ned) + right_body * math.cos(self.yaw_ned)
+
         sp = TrajectorySetpoint()
         sp.timestamp = now_us
-        hovering = abs(fwd) < 1e-3 and abs(left) < 1e-3
-        if hovering and self.pos_ready:
-            if self.hold_xy_ned is None:
-                self.hold_xy_ned = (self.cur_x_ned, self.cur_y_ned)
-            sp.position = [
-                float(self.hold_xy_ned[0]),
-                float(self.hold_xy_ned[1]),
-                float(self.current_target_z_ned),
-            ]
-            sp.velocity = [float('nan'), float('nan'), float('nan')]
-        else:
-            self.hold_xy_ned = None
-            right_body = -left
-            vx_ned = fwd * math.cos(self.yaw_ned) - right_body * math.sin(self.yaw_ned)
-            vy_ned = fwd * math.sin(self.yaw_ned) + right_body * math.cos(self.yaw_ned)
-            sp.position = [float('nan'), float('nan'), float(self.current_target_z_ned)]
-            sp.velocity = [float(vx_ned), float(vy_ned), float('nan')]
+        sp.position = [float('nan'), float('nan'), float(target_z_ned)]
+        sp.velocity = [float(vx_ned), float(vy_ned), float('nan')]
         sp.yaw = float('nan')
         sp.yawspeed = float(-yaw_enu)
         self.setpoint_pub.publish(sp)
