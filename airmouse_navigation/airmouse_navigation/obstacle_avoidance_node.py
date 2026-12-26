@@ -115,43 +115,56 @@ class ObstacleAvoidanceNode(Node):
         speed = math.hypot(vx, vy)
         out.angular.z = self.cmd.angular.z
 
-        # 1. Soft prop-guard repulsion only if a wall comes closer than 0.36 m
+        # 1. 360-deg prop-guard repulsion if any wall or pillar comes closer than 0.48 m
         closest_pt = min(self.points, key=lambda pt: pt[0] ** 2 + pt[1] ** 2)
         closest_d = math.hypot(closest_pt[0], closest_pt[1])
         guard_vx, guard_vy = 0.0, 0.0
-        if 1e-3 < closest_d < 0.36:
-            push = min(0.10, (0.36 - closest_d) * 0.8)
-            guard_vx = -(closest_pt[0] / closest_d) * push
-            guard_vy = -(closest_pt[1] / closest_d) * push
+        obs_nx, obs_ny = 0.0, 0.0
+        if 1e-3 < closest_d < 0.48:
+            obs_nx = closest_pt[0] / closest_d
+            obs_ny = closest_pt[1] / closest_d
+            push = min(0.30, (0.48 - closest_d) * 1.4)
+            guard_vx = -obs_nx * push
+            guard_vy = -obs_ny * push
 
         if speed < 0.01:
             self.turn_dir = 0.0
             out.linear.x = guard_vx
             out.linear.y = guard_vy
-            return 'GUARD_REPEL' if closest_d < 0.36 else 'CLEAR'
+            return 'GUARD_REPEL' if closest_d < 0.48 else 'CLEAR'
 
-        # 2. Smooth damped corridor centering (balance left vs right wall inside 1.0 m passages)
-        left_d = [abs(y) for x, y in self.points if 0.18 < y < 0.62 and -0.15 < x < 0.45]
-        right_d = [abs(y) for x, y in self.points if -0.62 < y < -0.18 and -0.15 < x < 0.45]
+        # 2. Smooth damped corridor centering (balance left vs right wall inside narrow passages)
+        left_d = [abs(y) for x, y in self.points if 0.18 < y < 0.65 and -0.15 < x < 0.45]
+        right_d = [abs(y) for x, y in self.points if -0.65 < y < -0.18 and -0.15 < x < 0.45]
         left_min = min(left_d) if left_d else math.inf
         right_min = min(right_d) if right_d else math.inf
 
         nudge_y = 0.0
-        if left_min < 0.60 and right_min < 0.60:
+        if left_min < 0.62 and right_min < 0.62:
             err = left_min - right_min  # >0 means closer to right wall -> nudge left (+y)
             if abs(err) > 0.04:
-                nudge_y = max(-0.06, min(0.06, 0.30 * err))
-        elif left_min < 0.38:
-            nudge_y = -min(0.09, (0.38 - left_min) * 0.6)
-        elif right_min < 0.38:
-            nudge_y = min(0.09, (0.38 - right_min) * 0.6)
+                nudge_y = max(-0.08, min(0.08, 0.35 * err))
+        elif left_min < 0.44:
+            nudge_y = -min(0.14, (0.44 - left_min) * 0.8)
+        elif right_min < 0.44:
+            nudge_y = min(0.14, (0.44 - right_min) * 0.8)
 
         # 3. Forward lane speed scaling
         dist = distance_ahead(self.points, vx, vy, self.half_width)
         scale = speed_scale(dist, self.stop_distance, self.slow_distance)
         limit = min(1.0, self.max_speed / speed)
-        out.linear.x = max(-self.max_speed, min(self.max_speed, vx * limit * scale + guard_vx))
-        out.linear.y = max(-self.max_speed, min(self.max_speed, vy * limit * scale + nudge_y + guard_vy))
+        cmd_vx = vx * limit * scale
+        cmd_vy = vy * limit * scale + nudge_y
+
+        # Remove velocity component pushing further toward a close (<0.45 m) obstacle
+        if 1e-3 < closest_d < 0.45:
+            into_obs = cmd_vx * obs_nx + cmd_vy * obs_ny
+            if into_obs > 0.0:
+                cmd_vx -= into_obs * obs_nx
+                cmd_vy -= into_obs * obs_ny
+
+        out.linear.x = max(-self.max_speed, min(self.max_speed, cmd_vx + guard_vx))
+        out.linear.y = max(-self.max_speed, min(self.max_speed, cmd_vy + guard_vy))
 
         if scale == 0.0:
             if vx > 0.0 and abs(self.cmd.angular.z) < 0.05:
@@ -161,6 +174,8 @@ class ObstacleAvoidanceNode(Node):
             return 'BLOCKED'
 
         self.turn_dir = 0.0
+        if closest_d < 0.45:
+            return 'GUARD_REPEL'
         return 'SLOW' if scale < 1.0 else 'CLEAR'
 
 

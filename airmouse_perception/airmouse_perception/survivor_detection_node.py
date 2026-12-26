@@ -107,13 +107,14 @@ class SurvivorDetectionNode(Node):
         focal_px = (img_width * 0.5) / max(math.tan(self.camera_hfov * 0.5), 1e-3)
         cam_dist = (focal_px * self.target_height_m) / max(float(bbox_h), 1.0)
         cam_dist = max(0.6, min(10.0, cam_dist))
+        # Reject distant sightings BEFORE checking LiDAR (prevents a nearby wall from turning a far blob into a fake close survivor)
+        if cam_dist > self.max_detect_dist:
+            return False
         lidar_dist = self._estimate_range(bearing)
-        if lidar_dist is not None and lidar_dist < cam_dist:
+        if lidar_dist is not None and abs(lidar_dist - cam_dist) <= 1.0:
             dist = lidar_dist
         else:
             dist = cam_dist
-        if dist > self.max_detect_dist:
-            return False
 
         sx = bx + dist * math.cos(yaw + bearing)
         sy = by + dist * math.sin(yaw + bearing)
@@ -140,8 +141,9 @@ class SurvivorDetectionNode(Node):
 
     def detect_red_survivors(self, image):
         hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-        mask_1 = cv2.inRange(hsv, (0, 110, 90), (10, 255, 255))
-        mask_2 = cv2.inRange(hsv, (170, 110, 90), (180, 255, 255))
+        # Strict high-saturation pure red (excludes amber/orange wall trim & lighting reflections)
+        mask_1 = cv2.inRange(hsv, (0, 150, 100), (6, 255, 255))
+        mask_2 = cv2.inRange(hsv, (174, 150, 100), (180, 255, 255))
         mask = cv2.bitwise_or(mask_1, mask_2)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
@@ -153,8 +155,12 @@ class SurvivorDetectionNode(Node):
             if area < self.min_area:
                 continue
             x, y, w, h = cv2.boundingRect(contour)
-            if w > 0 and h > 0:
-                detections.append((x + w // 2, y + h // 2, float(h)))
+            if w <= 0 or h <= 0:
+                continue
+            aspect = w / float(h)
+            if not (0.35 <= aspect <= 2.4):
+                continue
+            detections.append((x + w // 2, y + h // 2, float(h)))
         return detections
 
     def update_tracks(self, detections, stamp_msg, img_width: int):
