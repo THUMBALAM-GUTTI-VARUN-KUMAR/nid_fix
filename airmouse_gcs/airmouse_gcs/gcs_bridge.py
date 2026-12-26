@@ -1,12 +1,12 @@
-import json
-import math
 
+import json
+import time
+
+import requests
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from std_msgs.msg import Float32, String
 from nav_msgs.msg import Odometry
-import requests
-from std_msgs.msg import String
 
 
 class GCSBridge(Node):
@@ -16,96 +16,129 @@ class GCSBridge(Node):
 
         self.declare_parameter(
             'backend_url',
-            'https://nidar-airmouse.onrender.com/telemetry'
+            'http://127.0.0.1:8000/telemetry'
         )
-        self.backend_url = str(self.get_parameter('backend_url').value)
+        self.declare_parameter('publish_interval_sec', 1.0)
+        self.declare_parameter('data_timeout_sec', 3.0)
 
-        self.altitude = 0.0
-        self.speed = 0.0
-        self.battery = 100
+        self.backend_url = self.get_parameter(
+            'backend_url'
+        ).value
 
-        self.telemetry_publisher = self.create_publisher(
+        self.interval = float(
+            self.get_parameter('publish_interval_sec').value
+        )
+        self.timeout = float(
+            self.get_parameter('data_timeout_sec').value
+        )
+
+        self.px4_state = None
+        self.altitude = None
+        self.speed = None
+
+        self.px4_time = 0.0
+        self.altitude_time = 0.0
+        self.odom_time = 0.0
+
+        self.create_subscription(
             String,
-            '/airmouse/gcs/telemetry',
+            '/airmouse/px4_state',
+            self.px4_callback,
             10
         )
 
-        self.status_publisher = self.create_publisher(
-            String,
-            '/airmouse/gcs/backend_status',
+        self.create_subscription(
+            Float32,
+            '/airmouse/altitude_est',
+            self.altitude_callback,
             10
         )
 
         self.create_subscription(
             Odometry,
             '/odom',
-            self.on_odom,
-            qos_profile_sensor_data
-        )
-
-        self.create_subscription(
-            String,
-            '/airmouse/px4_state',
-            self.on_px4_state,
+            self.odom_callback,
             10
         )
 
-        self.timer = self.create_timer(2.0, self.sync_telemetry)
-
-        self.get_logger().info(
-            f'NIDAR GCS bridge started -> {self.backend_url}'
+        self.timer = self.create_timer(
+            self.interval,
+            self.send_telemetry
         )
 
-    def on_odom(self, msg: Odometry):
-        self.altitude = round(max(0.0, float(msg.pose.pose.position.z)), 2)
-        vx = float(msg.twist.twist.linear.x)
-        vy = float(msg.twist.twist.linear.y)
-        self.speed = round(math.hypot(vx, vy), 2)
+        self.get_logger().info(
+            f'GCS telemetry bridge started: {self.backend_url}'
+        )
 
-    def on_px4_state(self, msg: String):
+    def px4_callback(self, msg):
         try:
-            data = json.loads(msg.data)
-            pct = float(data.get('battery_pct', -1.0))
-            if pct >= 0.0:
-                self.battery = int(round(pct))
-        except (ValueError, TypeError):
-            pass
+            self.px4_state = json.loads(msg.data)
+            self.px4_time = time.monotonic()
+        except json.JSONDecodeError:
+            self.get_logger().warning('Invalid PX4 JSON received')
 
-    def publish_status(self, status: str):
-        msg = String()
-        msg.data = status
-        self.status_publisher.publish(msg)
+    def altitude_callback(self, msg):
+        self.altitude = float(msg.data)
+        self.altitude_time = time.monotonic()
 
-    def sync_telemetry(self):
+    def odom_callback(self, msg):
+        velocity = msg.twist.twist.linear
+
+        self.speed = (
+            velocity.x ** 2 +
+            velocity.y ** 2 +
+            velocity.z ** 2
+        ) ** 0.5
+
+        self.odom_time = time.monotonic()
+
+    def send_telemetry(self):
+        now = time.monotonic()
+
+        if self.px4_state is None:
+            return
+
+        if not self.px4_state.get('connected', False):
+            return
+
+        if self.px4_state.get('battery_pct', -1) < 0:
+            return
+
+        if self.altitude is None or self.speed is None:
+            return
+
+        if now - self.px4_time > self.timeout:
+            return
+
+        if now - self.altitude_time > self.timeout:
+            return
+
+        if now - self.odom_time > self.timeout:
+            return
+
         payload = {
             'altitude': self.altitude,
             'speed': self.speed,
-            'battery': self.battery,
+            'battery': self.px4_state['battery_pct']
         }
+
         try:
-            post_res = requests.post(
+            response = requests.post(
                 self.backend_url,
                 json=payload,
-                timeout=5
+                timeout=2.0
             )
-            post_res.raise_for_status()
+            response.raise_for_status()
 
-            get_res = requests.get(self.backend_url, timeout=5)
-            get_res.raise_for_status()
-            telemetry = get_res.json()
+            self.get_logger().info(
+                'Real telemetry sent to GCS backend',
+                throttle_duration_sec=5.0
+            )
 
-            if isinstance(telemetry, dict):
-                out = String()
-                out.data = json.dumps(telemetry)
-                self.telemetry_publisher.publish(out)
-
-            self.publish_status('BACKEND_CONNECTED')
-
-        except (requests.RequestException, ValueError) as error:
-            self.publish_status('BACKEND_DISCONNECTED')
+        except requests.RequestException as error:
             self.get_logger().warning(
-                f'GCS telemetry sync failed: {error}',
-                throttle_duration_sec=10.0,
+                f'Backend connection failed: {error}',
+                throttle_duration_sec=5.0
             )
 
 
