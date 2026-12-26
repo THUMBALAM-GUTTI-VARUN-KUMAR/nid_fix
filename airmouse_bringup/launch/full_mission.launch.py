@@ -24,6 +24,7 @@ def build(ctx):
         if p in CFG: pr.insert(0, share(p, 'config', CFG[p]))
         if e == 'gcs_bridge': pr.append({'backend_url': f'{gcs_url}/telemetry'})
         if e == 'mission_status': pr.append({'backend_url': f'{gcs_url}/mission'})
+        if e == 'map_exporter': pr.append({'backend_url': f'{gcs_url}/map'})
         return Node(package=p, executable=e, name=e, parameters=pr, remappings=REMAP.get(e, []), output='screen')
     acts = [node('airmouse_navigation', 'obstacle_avoidance_node'), node('airmouse_navigation', 'mission_manager_node')]
     if not full: return acts
