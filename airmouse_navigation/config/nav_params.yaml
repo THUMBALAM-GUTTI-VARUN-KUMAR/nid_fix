@@ -1,8 +1,8 @@
 obstacle_avoidance_node:
   ros__parameters:
-    stop_distance: 0.60
-    slow_distance: 1.15
-    lane_half_width: 0.34
+    stop_distance: 0.48
+    slow_distance: 0.95
+    lane_half_width: 0.28
     self_filter_range: 0.18
     cruise_speed: 0.28
     turn_rate: 0.45
@@ -26,10 +26,19 @@ mission_manager_node:
 
 path_planning_node:
   ros__parameters:
-    inflation_radius: 0.18
+    inflation_radius: 0.30
     planning_period: 1.0
     occupied_threshold: 50
     flight_altitude: 1.25
     base_frame: "base_link"
     map_topic: "/map"
     mission_topic: "/airmouse/mission_state"
+    use_arena_geofence: true
+    arena_min_x: -0.45
+    arena_max_x: 14.45
+    arena_min_y: 0.65
+    arena_max_y: 15.55
+    use_entrance_override: false
+    entrance_trigger_y: 2.75
+    entrance_target_x: 0.0
+    entrance_target_y: 3.10

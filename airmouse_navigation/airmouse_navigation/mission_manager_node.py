@@ -44,6 +44,7 @@ class MissionManagerNode(Node):
         self.low_battery = False
         self.survivors = 0
         self.planner_status = 'IDLE'
+        self.no_frontier_since = None
 
         self.create_subscription(
             Odometry, p('odom_topic', '/airmouse/odom'),
@@ -97,7 +98,7 @@ class MissionManagerNode(Node):
         elapsed = self.now() - self.state_since
         odom_ok = self.odom_time is not None and self.now() - self.odom_time <= self.timeout
         flying = self.state in ('TAKEOFF', 'EXPLORE', 'RETURN_EXIT')
-        height = max(self.position[2] - self.home[2], self.position[2]) if self.home else 0.0
+        height = (self.position[2] - self.home[2]) if (self.home is not None and self.position is not None) else 0.0
 
         # Emergencies are checked first
         if flying and self.abort:
@@ -123,11 +124,20 @@ class MissionManagerNode(Node):
                 self.change('LAND', 'takeoff took too long')
 
         elif self.state == 'EXPLORE':
+            if self.planner_status == 'NO_REACHABLE_FRONTIER':
+                if self.no_frontier_since is None:
+                    self.no_frontier_since = self.now()
+            else:
+                self.no_frontier_since = None
+            no_frontier_held = (
+                self.no_frontier_since is not None
+                and (self.now() - self.no_frontier_since) >= 8.0
+            )
             if self.low_battery:
                 self.change('RETURN_EXIT', 'low battery')
             elif self.survivors >= self.survivor_target:
                 self.change('RETURN_EXIT', 'all survivors found')
-            elif self.planner_status == 'NO_REACHABLE_FRONTIER' and elapsed > 20.0:
+            elif no_frontier_held and elapsed > 20.0:
                 self.change('RETURN_EXIT', 'all frontiers explored')
             elif elapsed > self.explore_limit:
                 self.change('RETURN_EXIT', 'time limit')

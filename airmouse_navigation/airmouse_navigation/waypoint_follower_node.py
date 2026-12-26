@@ -75,13 +75,17 @@ class WaypointFollowerNode(Node):
             and (self._now() - self.wp_time) <= self.wp_timeout
         )
 
-        if not wp_fresh or self.planner_status == 'WAITING_FOR_MAP':
-            cmd.angular.z = 0.25
+        if self.planner_status == 'WAITING_FOR_MAP':
+            cmd.angular.z = 0.20
             self.cmd_pub.publish(cmd)
             return
-        if self.planner_status == 'NO_REACHABLE_FRONTIER' and self.mission_state == 'EXPLORE':
-            cmd.angular.z = 0.22
-            cmd.linear.x = 0.08
+        if not wp_fresh or self.planner_status in (
+            'NO_REACHABLE_FRONTIER',
+            'START_BLOCKED',
+            'RETURN_PATH_BLOCKED',
+            'EXIT_REACHED',
+            'IDLE',
+        ):
             self.cmd_pub.publish(cmd)
             return
 

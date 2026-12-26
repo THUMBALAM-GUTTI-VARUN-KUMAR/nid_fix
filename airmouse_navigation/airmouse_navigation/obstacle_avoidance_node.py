@@ -154,7 +154,7 @@ class ObstacleAvoidanceNode(Node):
         out.linear.y = max(-self.max_speed, min(self.max_speed, vy * limit * scale + nudge_y + guard_vy))
 
         if scale == 0.0:
-            if vx > 0.0:
+            if vx > 0.0 and abs(self.cmd.angular.z) < 0.05:
                 if self.turn_dir == 0.0:
                     self.turn_dir = freer_side(self.points)
                 out.angular.z = self.turn_dir * self.turn_rate

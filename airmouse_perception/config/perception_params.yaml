@@ -26,7 +26,13 @@ camera_driver_node:
 survivor_detection_node:
   ros__parameters:
     input_topic: "/airmouse/camera/image"
+    scan_topic: "/scan"
     count_topic: "/airmouse/survivor_count"
-    min_contour_area: 150.0
+    min_contour_area: 900.0
+    target_height_m: 0.65
     match_distance: 100.0
     track_timeout: 2.0
+    camera_hfov: 1.35
+    max_detect_distance: 3.5
+    max_bearing_rad: 0.45
+    dedup_radius: 2.8

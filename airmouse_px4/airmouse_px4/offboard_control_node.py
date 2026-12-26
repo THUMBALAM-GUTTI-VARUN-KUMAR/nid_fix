@@ -9,6 +9,7 @@ from px4_msgs.msg import (
     OffboardControlMode,
     TrajectorySetpoint,
     VehicleCommand,
+    VehicleControlMode,
     VehicleOdometry,
 )
 
@@ -27,6 +28,7 @@ class OffboardControlNode(Node):
         self.declare_parameter('max_vertical_speed_mps', 0.50)
         self.declare_parameter('max_yaw_rate_radps', 0.60)
         self.declare_parameter('cmd_timeout_sec', 0.50)
+        self.declare_parameter('arm_delay_sec', 2.0)
         self.declare_parameter('auto_arm_and_offboard', True)
 
         self.rate_hz = float(self.get_parameter('setpoint_rate_hz').value)
@@ -35,11 +37,20 @@ class OffboardControlNode(Node):
         self.max_z_mps = float(self.get_parameter('max_vertical_speed_mps').value)
         self.max_yaw_radps = float(self.get_parameter('max_yaw_rate_radps').value)
         self.cmd_timeout_sec = float(self.get_parameter('cmd_timeout_sec').value)
+        self.arm_delay_sec = float(self.get_parameter('arm_delay_sec').value)
         self.auto_arm = bool(self.get_parameter('auto_arm_and_offboard').value)
 
         self.tick_count = 0
         self.yaw_ned = 0.0
+        self.cur_x_ned = 0.0
+        self.cur_y_ned = 0.0
+        self.cur_z_ned = 0.0
+        self.pos_ready = False
+        self.hold_xy_ned = None
+        self.current_target_z_ned = 0.0
         self.odom_ready = False
+        self.is_armed = False
+        self.is_offboard = False
         self.mission_state = 'INIT'
         self.land_sent = False
 
@@ -53,6 +64,9 @@ class OffboardControlNode(Node):
         # Subscribers
         self.create_subscription(
             VehicleOdometry, '/fmu/out/vehicle_odometry', self.odom_cb, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            VehicleControlMode, '/fmu/out/vehicle_control_mode', self.control_mode_cb, qos_profile_sensor_data
         )
         self.create_subscription(String, '/airmouse/mission_state', self.mission_cb, 10)
         self.create_subscription(Twist, '/airmouse/cmd_vel_safe', self.cmd_vel_cb, 10)
@@ -84,7 +98,17 @@ class OffboardControlNode(Node):
         siny = 2.0 * (qw * qz + qx * qy)
         cosy = 1.0 - 2.0 * (qy * qy + qz * qz)
         self.yaw_ned = math.atan2(siny, cosy)
+        px, py, pz = float(msg.position[0]), float(msg.position[1]), float(msg.position[2])
+        if math.isfinite(px) and math.isfinite(py) and math.isfinite(pz):
+            self.cur_x_ned = px
+            self.cur_y_ned = py
+            self.cur_z_ned = pz
+            self.pos_ready = True
         self.odom_ready = True
+
+    def control_mode_cb(self, msg: VehicleControlMode):
+        self.is_armed = bool(msg.flag_armed)
+        self.is_offboard = bool(msg.flag_control_offboard_enabled)
 
     def mission_cb(self, msg: String):
         new_state = msg.data.strip().upper()
@@ -93,6 +117,10 @@ class OffboardControlNode(Node):
             self.mission_state = new_state
             if new_state == 'INIT':
                 self.land_sent = False
+                self.hold_xy_ned = None
+            elif new_state == 'TAKEOFF':
+                self.current_target_z_ned = self.cur_z_ned if self.pos_ready else 0.0
+                self.hold_xy_ned = (self.cur_x_ned, self.cur_y_ned) if self.pos_ready else None
 
     def cmd_vel_cb(self, msg: Twist):
         self.cmd_fwd = _clamp(float(msg.linear.x), self.max_xy_mps)
@@ -144,16 +172,18 @@ class OffboardControlNode(Node):
 
         active_flight = self.mission_state in ('TAKEOFF', 'EXPLORE', 'RETURN_EXIT')
 
-        # 2. Switch to OFFBOARD mode (176, 1, 6) and ARM (400, 1) only after TAKEOFF starts
+        # 2. Switch to OFFBOARD mode (176, 1, 6) and ARM (400, 1) only until confirmed
         if (
             self.auto_arm
             and active_flight
             and self.odom_ready
-            and self.tick_count >= int(self.rate_hz)
+            and self.tick_count >= max(1, int(round(self.arm_delay_sec * self.rate_hz)))
         ):
             if self.tick_count % int(self.rate_hz) == 0:
-                self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
-                self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0)
+                if not self.is_offboard:
+                    self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 1.0, 6.0)
+                if not self.is_armed:
+                    self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 1.0)
 
         # 3. Hover in place during TAKEOFF or when velocity commands time out
         cmd_fresh = (
@@ -169,17 +199,39 @@ class OffboardControlNode(Node):
             left = 0.0
             yaw_enu = 0.0
 
-        # 4. Convert body ENU velocity (forward, left) -> world NED (North, East)
-        right_body = -left
-        vx_ned = fwd * math.cos(self.yaw_ned) - right_body * math.sin(self.yaw_ned)
-        vy_ned = fwd * math.sin(self.yaw_ned) + right_body * math.cos(self.yaw_ned)
+        # 4. Smooth altitude ramp during TAKEOFF; hold target altitude during flight
+        dt = 1.0 / max(self.rate_hz, 5.0)
+        desired_z_ned = -self.target_alt_m if active_flight else (self.cur_z_ned if self.pos_ready else 0.0)
+        if self.mission_state == 'TAKEOFF':
+            climb_rate = self.cmd_vz_up if (cmd_fresh and self.cmd_vz_up > 0.01) else self.max_z_mps
+            step_z = min(climb_rate, self.max_z_mps) * dt
+            if self.current_target_z_ned > desired_z_ned:
+                self.current_target_z_ned = max(desired_z_ned, self.current_target_z_ned - step_z)
+            else:
+                self.current_target_z_ned = desired_z_ned
+        else:
+            self.current_target_z_ned = desired_z_ned
 
-        target_z_ned = -self.target_alt_m if active_flight else 0.0
-
+        # 5. Convert body ENU velocity (forward, left) -> world NED (North, East), holding XY when hovering
         sp = TrajectorySetpoint()
         sp.timestamp = now_us
-        sp.position = [float('nan'), float('nan'), float(target_z_ned)]
-        sp.velocity = [float(vx_ned), float(vy_ned), float('nan')]
+        hovering = abs(fwd) < 1e-3 and abs(left) < 1e-3
+        if hovering and self.pos_ready:
+            if self.hold_xy_ned is None:
+                self.hold_xy_ned = (self.cur_x_ned, self.cur_y_ned)
+            sp.position = [
+                float(self.hold_xy_ned[0]),
+                float(self.hold_xy_ned[1]),
+                float(self.current_target_z_ned),
+            ]
+            sp.velocity = [float('nan'), float('nan'), float('nan')]
+        else:
+            self.hold_xy_ned = None
+            right_body = -left
+            vx_ned = fwd * math.cos(self.yaw_ned) - right_body * math.sin(self.yaw_ned)
+            vy_ned = fwd * math.sin(self.yaw_ned) + right_body * math.cos(self.yaw_ned)
+            sp.position = [float('nan'), float('nan'), float(self.current_target_z_ned)]
+            sp.velocity = [float(vx_ned), float(vy_ned), float('nan')]
         sp.yaw = float('nan')
         sp.yawspeed = float(-yaw_enu)
         self.setpoint_pub.publish(sp)
