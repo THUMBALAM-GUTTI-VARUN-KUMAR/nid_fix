@@ -3,10 +3,11 @@
 import math
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 
 
 def scan_to_points(ranges, angle_min, angle_increment, min_valid, max_valid):
@@ -62,23 +63,40 @@ class ObstacleAvoidanceNode(Node):
         self.turn_rate = p('turn_rate', 0.40)
         self.timeout = p('data_timeout', 0.5)
         self.lidar_yaw = p('lidar_yaw_offset', 0.0)
+        self.use_geofence = bool(p('use_arena_geofence', True))
+        self.arena_min_x = float(p('arena_min_x', -0.45))
+        self.arena_max_x = float(p('arena_max_x', 14.45))
+        self.arena_min_y = float(p('arena_min_y', 0.65))
+        self.arena_max_y = float(p('arena_max_y', 15.55))
+        self.geofence_margin = float(p('geofence_margin', 0.15))
+        self.max_altitude_m = float(p('max_altitude_m', 2.15))
 
         self.points = []
         self.cmd = Twist()
         self.scan_time = None
         self.cmd_time = None
         self.turn_dir = 0.0
+        self.pose = None  # (x, y, z, yaw)
+        self.mission_state = 'INIT'
+        self.entered_arena = False
 
         self.create_subscription(
             LaserScan, p('scan_topic', '/scan'), self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(
+            Odometry, p('odom_topic', '/odom'), self.on_odom, qos_profile_sensor_data)
+        self.create_subscription(
+            String, '/airmouse/mission_state', self.on_mission_state, 10)
         self.create_subscription(
             Twist, p('input_cmd_topic', '/airmouse/cmd_vel_nav'), self.on_cmd, 10)
         self.cmd_pub = self.create_publisher(
             Twist, p('output_cmd_topic', '/airmouse/cmd_vel_safe'), 10)
         self.status_pub = self.create_publisher(String, '/airmouse/avoidance_status', 10)
+        self.geofence_pub = self.create_publisher(Bool, '/airmouse/geofence_breach', 10)
 
         self.create_timer(0.05, self.control_loop)
-        self.get_logger().info('Obstacle avoidance started (damped corridor centering active)')
+        self.get_logger().info(
+            'Obstacle avoidance started (damped corridor centering + 360 guard + hard geofence active)'
+        )
 
     def now(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -93,11 +111,89 @@ class ObstacleAvoidanceNode(Node):
         self.cmd = msg
         self.cmd_time = self.now()
 
+    def on_odom(self, msg):
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self.pose = (float(p.x), float(p.y), float(p.z), yaw)
+        if p.y >= self.arena_min_y + 0.25:
+            self.entered_arena = True
+
+    def on_mission_state(self, msg):
+        self.mission_state = msg.data.strip().upper()
+        if self.mission_state == 'INIT':
+            self.entered_arena = False
+
+    def _apply_hard_geofence(self, out):
+        """Enforce hard 15m x 15m arena geofence and 8ft (2.44m) ceiling guard."""
+        if not self.use_geofence or self.pose is None:
+            return False, False
+        px, py, pz, yaw = self.pose
+        clamped = False
+        breached = False
+
+        # Ceiling guard (keeps drone safely below 8 ft = 2.44 m net)
+        if pz >= self.max_altitude_m and out.linear.z > 0.0:
+            out.linear.z = 0.0
+            clamped = True
+        if pz >= self.max_altitude_m + 0.15:
+            out.linear.z = min(out.linear.z, -0.20)
+            breached = True
+
+        # Horizontal arena geofence active during EXPLORE once drone enters the maze
+        if self.mission_state != 'EXPLORE' or not self.entered_arena:
+            return clamped, breached
+
+        c, s = math.cos(yaw), math.sin(yaw)
+        wvx = out.linear.x * c - out.linear.y * s
+        wvy = out.linear.x * s + out.linear.y * c
+
+        m = self.geofence_margin
+        if px <= self.arena_min_x + m:
+            if wvx < 0.0:
+                wvx = 0.0
+                clamped = True
+            if px < self.arena_min_x:
+                wvx = max(wvx, 0.25)
+                clamped = True
+                breached = True
+        elif px >= self.arena_max_x - m:
+            if wvx > 0.0:
+                wvx = 0.0
+                clamped = True
+            if px > self.arena_max_x:
+                wvx = min(wvx, -0.25)
+                clamped = True
+                breached = True
+
+        if py <= self.arena_min_y + m:
+            if wvy < 0.0:
+                wvy = 0.0
+                clamped = True
+            if py < self.arena_min_y:
+                wvy = max(wvy, 0.25)
+                clamped = True
+                breached = True
+        elif py >= self.arena_max_y - m:
+            if wvy > 0.0:
+                wvy = 0.0
+                clamped = True
+            if py > self.arena_max_y:
+                wvy = min(wvy, -0.25)
+                clamped = True
+                breached = True
+
+        if clamped:
+            out.linear.x = max(-self.max_speed, min(self.max_speed, wvx * c + wvy * s))
+            out.linear.y = max(-self.max_speed, min(self.max_speed, -wvx * s + wvy * c))
+        return clamped, breached
+
     def fresh(self, t):
         return t is not None and self.now() - t <= self.timeout
 
     def control_loop(self):
         out = Twist()
+        breached = False
         if not self.fresh(self.cmd_time):
             status = 'NO_COMMAND'
         else:
@@ -106,24 +202,28 @@ class ObstacleAvoidanceNode(Node):
                 status = 'NO_LIDAR'
             else:
                 status = self.filter_motion(out)
+            clamped, breached = self._apply_hard_geofence(out)
+            if clamped and status not in ('BLOCKED', 'NO_LIDAR'):
+                status = 'GEOFENCE_CLAMP'
 
         self.cmd_pub.publish(out)
         self.status_pub.publish(String(data=status))
+        self.geofence_pub.publish(Bool(data=breached))
 
     def filter_motion(self, out):
         vx, vy = self.cmd.linear.x, self.cmd.linear.y
         speed = math.hypot(vx, vy)
         out.angular.z = self.cmd.angular.z
 
-        # 1. 360-deg prop-guard repulsion if any wall or pillar comes closer than 0.48 m
+        # 1. 360-deg prop-guard repulsion if any wall or pillar comes closer than 0.34 m (safe for 1.0 m corridors)
         closest_pt = min(self.points, key=lambda pt: pt[0] ** 2 + pt[1] ** 2)
         closest_d = math.hypot(closest_pt[0], closest_pt[1])
         guard_vx, guard_vy = 0.0, 0.0
         obs_nx, obs_ny = 0.0, 0.0
-        if 1e-3 < closest_d < 0.48:
+        if 1e-3 < closest_d < 0.34:
             obs_nx = closest_pt[0] / closest_d
             obs_ny = closest_pt[1] / closest_d
-            push = min(0.30, (0.48 - closest_d) * 1.4)
+            push = min(0.28, (0.34 - closest_d) * 1.6)
             guard_vx = -obs_nx * push
             guard_vy = -obs_ny * push
 
@@ -131,23 +231,23 @@ class ObstacleAvoidanceNode(Node):
             self.turn_dir = 0.0
             out.linear.x = guard_vx
             out.linear.y = guard_vy
-            return 'GUARD_REPEL' if closest_d < 0.48 else 'CLEAR'
+            return 'GUARD_REPEL' if closest_d < 0.34 else 'CLEAR'
 
-        # 2. Smooth damped corridor centering (balance left vs right wall inside narrow passages)
-        left_d = [abs(y) for x, y in self.points if 0.18 < y < 0.65 and -0.15 < x < 0.45]
-        right_d = [abs(y) for x, y in self.points if -0.65 < y < -0.18 and -0.15 < x < 0.45]
+        # 2. Smooth damped corridor centering (balance left vs right wall inside 1.0 m passages)
+        left_d = [abs(y) for x, y in self.points if 0.16 < y < 0.65 and -0.15 < x < 0.45]
+        right_d = [abs(y) for x, y in self.points if -0.65 < y < -0.16 and -0.15 < x < 0.45]
         left_min = min(left_d) if left_d else math.inf
         right_min = min(right_d) if right_d else math.inf
 
         nudge_y = 0.0
         if left_min < 0.62 and right_min < 0.62:
             err = left_min - right_min  # >0 means closer to right wall -> nudge left (+y)
-            if abs(err) > 0.04:
-                nudge_y = max(-0.08, min(0.08, 0.35 * err))
-        elif left_min < 0.44:
-            nudge_y = -min(0.14, (0.44 - left_min) * 0.8)
-        elif right_min < 0.44:
-            nudge_y = min(0.14, (0.44 - right_min) * 0.8)
+            if abs(err) > 0.03:
+                nudge_y = max(-0.10, min(0.10, 0.40 * err))
+        elif left_min < 0.36:
+            nudge_y = -min(0.14, (0.36 - left_min) * 0.9)
+        elif right_min < 0.36:
+            nudge_y = min(0.14, (0.36 - right_min) * 0.9)
 
         # 3. Forward lane speed scaling
         dist = distance_ahead(self.points, vx, vy, self.half_width)
@@ -156,8 +256,8 @@ class ObstacleAvoidanceNode(Node):
         cmd_vx = vx * limit * scale
         cmd_vy = vy * limit * scale + nudge_y
 
-        # Remove velocity component pushing further toward a close (<0.45 m) obstacle
-        if 1e-3 < closest_d < 0.45:
+        # Remove velocity component pushing further toward a close (<0.33 m) obstacle
+        if 1e-3 < closest_d < 0.33:
             into_obs = cmd_vx * obs_nx + cmd_vy * obs_ny
             if into_obs > 0.0:
                 cmd_vx -= into_obs * obs_nx
@@ -174,7 +274,7 @@ class ObstacleAvoidanceNode(Node):
             return 'BLOCKED'
 
         self.turn_dir = 0.0
-        if closest_d < 0.45:
+        if closest_d < 0.33:
             return 'GUARD_REPEL'
         return 'SLOW' if scale < 1.0 else 'CLEAR'
 

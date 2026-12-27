@@ -590,8 +590,14 @@ class PathPlanningNode(Node):
             if self.entry_position is None:
                 self.clear_path('ENTRY_NOT_SAVED')
                 return
-            if math.dist(position, self.entry_position) <= 0.55:
+            dist_to_entry = math.dist(position, self.entry_position)
+            if dist_to_entry <= 0.18:
                 self.clear_path('EXIT_REACHED')
+                return
+            if dist_to_entry <= 0.65:
+                self._publish_single_waypoint(
+                    self.entry_position[0], self.entry_position[1], 'RETURNING_TO_EXIT'
+                )
                 return
             path = self._plan_return_path(start, raw_grid, safe_grid, self.entry_position)
             if not path:

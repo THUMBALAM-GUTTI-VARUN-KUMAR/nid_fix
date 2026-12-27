@@ -31,8 +31,11 @@ class MissionManagerNode(Node):
         self.takeoff_limit = p('takeoff_time_limit', 15.0)
         self.return_limit = p('return_time_limit', 180.0)
         self.land_limit = p('land_time_limit', 20.0)
-        self.home_radius = p('home_radius', 0.4)
+        self.home_radius = p('home_radius', 0.20)
         self.timeout = p('odom_timeout', 1.0)
+        self.comm_loss_timeout = float(p('comm_loss_timeout', 15.0))
+        self.enable_comm_loss_failsafe = bool(p('enable_comm_loss_failsafe', True))
+        self.geofence_breach_timeout = float(p('geofence_breach_timeout', 2.0))
 
         self.state = 'INIT'
         self.state_since = None
@@ -41,26 +44,40 @@ class MissionManagerNode(Node):
         self.odom_time = None
         self.start = False
         self.abort = False
+        self.recall = False
         self.low_battery = False
         self.survivors = 0
         self.planner_status = 'IDLE'
         self.no_frontier_since = None
+        self.gcs_link_seen = False
+        self.gcs_link_ok = True
+        self.gcs_lost_since = None
+        self.geofence_breach_since = None
+        self.failsafe_status = 'NOMINAL'
 
         self.create_subscription(
             Odometry, p('odom_topic', '/airmouse/odom'),
             self.on_odom, qos_profile_sensor_data)
         self.create_subscription(Bool, '/airmouse/start', self.on_start, 10)
         self.create_subscription(Bool, '/airmouse/abort', self.on_abort, 10)
+        self.create_subscription(Bool, '/airmouse/recall', self.on_recall, 10)
         self.create_subscription(Bool, '/airmouse/low_battery', self.on_battery, 10)
+        self.create_subscription(Bool, '/airmouse/gcs_link_ok', self.on_gcs_link, 10)
+        self.create_subscription(Bool, '/airmouse/geofence_breach', self.on_geofence_breach, 10)
         self.create_subscription(Int32, '/airmouse/survivor_count', self.on_survivors, 10)
         self.create_subscription(String, '/planner_status', self.on_planner_status, 10)
 
         self.state_pub = self.create_publisher(String, '/airmouse/mission_state', 10)
+        self.failsafe_pub = self.create_publisher(String, '/airmouse/failsafe_status', 10)
+        self.land_now_pub = self.create_publisher(Bool, '/airmouse/land_now', 10)
         self.cmd_pub = self.create_publisher(
             Twist, p('cmd_topic', '/airmouse/cmd_vel_nav'), 10)
 
         self.create_timer(0.1, self.step)  # 10 times per second
-        self.get_logger().info('Mission manager started: waiting in INIT')
+        self.get_logger().info(
+            f'Mission manager started: waiting in INIT (home_radius={self.home_radius:.2f}m, '
+            f'comm_loss_timeout={self.comm_loss_timeout:.1f}s)'
+        )
 
     def now(self):
         return self.get_clock().now().nanoseconds / 1e9
@@ -76,10 +93,43 @@ class MissionManagerNode(Node):
             self.start = True
 
     def on_abort(self, msg):
-        self.abort = self.abort or msg.data
+        if msg.data:
+            self.abort = True
+            self.failsafe_status = 'EMERGENCY_STOP'
+
+    def on_recall(self, msg):
+        if msg.data:
+            self.recall = True
+            if self.failsafe_status == 'NOMINAL':
+                self.failsafe_status = 'RECALL'
 
     def on_battery(self, msg):
-        self.low_battery = self.low_battery or msg.data
+        if msg.data:
+            self.low_battery = True
+            if self.failsafe_status == 'NOMINAL':
+                self.failsafe_status = 'LOW_BATTERY'
+
+    def on_gcs_link(self, msg):
+        now = self.now()
+        if msg.data:
+            self.gcs_link_seen = True
+            self.gcs_link_ok = True
+            self.gcs_lost_since = None
+            if self.failsafe_status == 'COMM_LOSS_RTH':
+                self.get_logger().info('GCS communication link recovered')
+        else:
+            if self.gcs_link_seen:
+                self.gcs_link_ok = False
+                if self.gcs_lost_since is None:
+                    self.gcs_lost_since = now
+
+    def on_geofence_breach(self, msg):
+        now = self.now()
+        if msg.data:
+            if self.geofence_breach_since is None:
+                self.geofence_breach_since = now
+        else:
+            self.geofence_breach_since = None
 
     def on_planner_status(self, msg):
         self.planner_status = msg.data.strip().upper()
@@ -100,15 +150,33 @@ class MissionManagerNode(Node):
         flying = self.state in ('TAKEOFF', 'EXPLORE', 'RETURN_EXIT')
         height = (self.position[2] - self.home[2]) if (self.home is not None and self.position is not None) else 0.0
 
+        comm_lost = (
+            self.enable_comm_loss_failsafe
+            and self.gcs_link_seen
+            and not self.gcs_link_ok
+            and self.gcs_lost_since is not None
+            and (self.now() - self.gcs_lost_since) >= self.comm_loss_timeout
+        )
+        geofence_persisted = (
+            self.geofence_breach_since is not None
+            and (self.now() - self.geofence_breach_since) >= self.geofence_breach_timeout
+        )
+
         # Emergencies are checked first
         if flying and self.abort:
-            self.change('LAND', 'abort requested')
+            self.failsafe_status = 'EMERGENCY_STOP'
+            self.land_now_pub.publish(Bool(data=True))
+            self.change('LAND', 'emergency stop / abort requested')
         elif flying and not odom_ok:
+            self.failsafe_status = 'ODOM_LOST'
+            self.land_now_pub.publish(Bool(data=True))
             self.change('LAND', 'position data lost')
 
         elif self.state == 'INIT':
             if self.start and odom_ok and not self.low_battery and not self.abort:
                 self.home = self.position
+                self.recall = False
+                self.failsafe_status = 'NOMINAL'
                 self.change('TAKEOFF', 'start received')
             elif self.start:
                 self.get_logger().warn(
@@ -117,7 +185,14 @@ class MissionManagerNode(Node):
 
         elif self.state == 'TAKEOFF':
             if self.low_battery:
+                self.failsafe_status = 'LOW_BATTERY'
                 self.change('LAND', 'low battery')
+            elif self.recall:
+                self.failsafe_status = 'RECALL'
+                self.change('LAND', 'emergency recall during takeoff')
+            elif comm_lost:
+                self.failsafe_status = 'COMM_LOSS_RTH'
+                self.change('LAND', 'comm loss during takeoff')
             elif height >= self.takeoff_height - 0.1:
                 self.change('EXPLORE', 'reached height')
             elif elapsed > self.takeoff_limit:
@@ -134,7 +209,17 @@ class MissionManagerNode(Node):
                 and (self.now() - self.no_frontier_since) >= 8.0
             )
             if self.low_battery:
-                self.change('RETURN_EXIT', 'low battery')
+                self.failsafe_status = 'LOW_BATTERY'
+                self.change('RETURN_EXIT', 'low battery failsafe')
+            elif self.recall:
+                self.failsafe_status = 'RECALL'
+                self.change('RETURN_EXIT', 'emergency recall requested')
+            elif comm_lost:
+                self.failsafe_status = 'COMM_LOSS_RTH'
+                self.change('RETURN_EXIT', 'comm-loss recovery -> returning to exit')
+            elif geofence_persisted:
+                self.failsafe_status = 'GEOFENCE_BREACH'
+                self.change('RETURN_EXIT', 'persistent geofence breach -> returning to exit')
             elif self.survivors >= self.survivor_target:
                 self.change('RETURN_EXIT', 'all survivors found')
             elif no_frontier_held and elapsed > 20.0:
@@ -144,8 +229,8 @@ class MissionManagerNode(Node):
 
         elif self.state == 'RETURN_EXIT':
             away = math.dist(self.position[:2], self.home[:2])
-            if away <= self.home_radius or self.planner_status == 'EXIT_REACHED':
-                self.change('LAND', 'back at launch pad')
+            if away <= self.home_radius or (self.planner_status == 'EXIT_REACHED' and away <= max(0.25, self.home_radius + 0.05)):
+                self.change('LAND', f'back at launch pad (err={away:.2f}m)')
             elif elapsed > self.return_limit:
                 self.change('LAND', 'return took too long')
 
@@ -159,6 +244,7 @@ class MissionManagerNode(Node):
 
     def publish(self):
         self.state_pub.publish(String(data=self.state))
+        self.failsafe_pub.publish(String(data=self.failsafe_status))
         if self.state in ('INIT', 'TAKEOFF', 'LAND', 'DONE'):
             cmd = Twist()
             if self.state == 'TAKEOFF':

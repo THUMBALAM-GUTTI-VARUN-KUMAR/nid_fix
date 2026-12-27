@@ -28,6 +28,10 @@ class SurvivorDetectionNode(Node):
         self.declare_parameter('max_detect_distance', 3.5)
         self.declare_parameter('max_bearing_rad', 0.45)
         self.declare_parameter('dedup_radius', 2.8)
+        self.declare_parameter('arena_origin_x', -0.5)
+        self.declare_parameter('arena_origin_y', 0.6)
+        self.declare_parameter('arena_grid_size', 15)
+        self.declare_parameter('grid_cell_size', 1.0)
 
         self.input_topic = self.get_parameter('input_topic').value
         self.scan_topic = self.get_parameter('scan_topic').value
@@ -41,6 +45,10 @@ class SurvivorDetectionNode(Node):
         self.max_detect_dist = float(self.get_parameter('max_detect_distance').value)
         self.max_bearing_rad = float(self.get_parameter('max_bearing_rad').value)
         self.dedup_radius = float(self.get_parameter('dedup_radius').value)
+        self.arena_origin_x = float(self.get_parameter('arena_origin_x').value)
+        self.arena_origin_y = float(self.get_parameter('arena_origin_y').value)
+        self.arena_grid_size = int(self.get_parameter('arena_grid_size').value)
+        self.grid_cell_size = float(self.get_parameter('grid_cell_size').value)
 
         self.bridge = CvBridge()
         self.tf_buffer = Buffer()
@@ -118,7 +126,11 @@ class SurvivorDetectionNode(Node):
 
         sx = bx + dist * math.cos(yaw + bearing)
         sy = by + dist * math.sin(yaw + bearing)
-        gx, gy = int(math.floor(sx)), int(math.floor(sy))
+        raw_gx = int(math.floor((sx - self.arena_origin_x) / max(self.grid_cell_size, 1e-3)))
+        raw_gy = int(math.floor((sy - self.arena_origin_y) / max(self.grid_cell_size, 1e-3)))
+        gx = max(0, min(self.arena_grid_size - 1, raw_gx))
+        gy = max(0, min(self.arena_grid_size - 1, raw_gy))
+        cell_label = f"{chr(ord('A') + gx)}{gy + 1}"
 
         for s in self.tagged_survivors:
             same_cell = (s['grid'][0] == gx and s['grid'][1] == gy)
@@ -131,11 +143,13 @@ class SurvivorDetectionNode(Node):
         entry = {
             'id': len(self.tagged_survivors) + 1,
             'grid': [gx, gy],
+            'cell': cell_label,
             'world': [round(sx, 2), round(sy, 2)],
         }
         self.tagged_survivors.append(entry)
         self.get_logger().info(
-            f"Survivor #{entry['id']} tagged at 1m grid ({gx}, {gy}) world=({sx:.2f}, {sy:.2f}) dist={dist:.2f}m"
+            f"Survivor #{entry['id']} tagged at 1m arena grid {cell_label} ({gx}, {gy}) "
+            f"world=({sx:.2f}, {sy:.2f}) dist={dist:.2f}m"
         )
         return True
 
