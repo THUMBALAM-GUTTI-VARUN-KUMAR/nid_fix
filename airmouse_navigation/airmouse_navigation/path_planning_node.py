@@ -36,8 +36,9 @@ from tf2_ros import Buffer, TransformListener
 
 
 class AStarPlanner:
-    def __init__(self, grid):
+    def __init__(self, grid, wall_clearance=None):
         self.grid = grid
+        self.wall_clearance = wall_clearance
         self.height, self.width = grid.shape
 
     def is_free(self, point):
@@ -53,7 +54,12 @@ class AStarPlanner:
             if dx and dy:
                 if not self.is_free((x + dx, y)) or not self.is_free((x, y + dy)):
                     continue
-            yield nxt, math.hypot(dx, dy)
+            step = math.hypot(dx, dy)
+            if self.wall_clearance is not None:
+                c = float(self.wall_clearance[nxt[1], nxt[0]])
+                if c < 9.0:
+                    step += (9.0 - c) * 0.45
+            yield nxt, step
 
     def plan(self, start, goal):
         if not self.is_free(start) or not self.is_free(goal):
@@ -115,6 +121,7 @@ class PathPlanningNode(Node):
         self.map_msg = None
         self.entry_position = None
         self.mission_state = 'INIT'
+        self.last_wall_clearance = None
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -227,14 +234,16 @@ class PathPlanningNode(Node):
 
     def inflate_obstacles(self, grid):
         resolution = self.map_msg.info.resolution
-        radius = self.get_parameter('inflation_radius').value
+        radius = float(self.get_parameter('inflation_radius').value)
         threshold = self.get_parameter('occupied_threshold').value
         occupied = grid >= threshold
-        blocked = (grid != 0) | occupied
-        padded = np.pad(~blocked, 1, constant_values=False)
-        clearance = distance_transform_edt(padded)[1:-1, 1:-1]
+        unknown = grid != 0
+        # Inflate ONLY real walls by inflation_radius so 1.0m doorways around unmapped corners never pinch shut
+        padded_occ = np.pad(~occupied, 1, constant_values=False)
+        wall_clearance = distance_transform_edt(padded_occ)[1:-1, 1:-1]
+        self.last_wall_clearance = wall_clearance
         return np.where(
-            blocked | (clearance * resolution <= radius + resolution / math.sqrt(2)),
+            unknown | (wall_clearance * resolution <= radius + 0.5 * resolution),
             100,
             0,
         )
@@ -438,7 +447,21 @@ class PathPlanningNode(Node):
             path_msg.poses.append(pose)
         self.path_pub.publish(path_msg)
         if len(path_msg.poses) > 1:
-            self.waypoint_pub.publish(path_msg.poses[min(12, len(path_msg.poses) - 1)])
+            # Corner-safe lookahead: max 6 cells (0.30 m), stopping before >30 deg bends so drone centers in 1.0m turns
+            max_idx = min(6, len(path_msg.poses) - 1)
+            chosen_idx = max_idx
+            p0 = path_msg.poses[0].pose.position
+            p1 = path_msg.poses[min(2, len(path_msg.poses) - 1)].pose.position
+            h0 = math.atan2(p1.y - p0.y, p1.x - p0.x)
+            for idx in range(3, max_idx + 1):
+                pa = path_msg.poses[idx - 1].pose.position
+                pb = path_msg.poses[idx].pose.position
+                hi = math.atan2(pb.y - pa.y, pb.x - pa.x)
+                diff = abs(math.atan2(math.sin(hi - h0), math.cos(hi - h0)))
+                if diff > math.radians(30.0):
+                    chosen_idx = idx - 1
+                    break
+            self.waypoint_pub.publish(path_msg.poses[max(1, chosen_idx)])
 
     def _room_waypoints(self, start, planner, raw_grid, position):
         rooms = [
@@ -579,7 +602,7 @@ class PathPlanningNode(Node):
         safe_grid = self.inflate_obstacles(raw_grid)
         if self.mission_state == 'EXPLORE' and self._inside_maze_arena(*position):
             safe_grid = self._apply_arena_geofence(safe_grid)
-        planner = AStarPlanner(safe_grid)
+        planner = AStarPlanner(safe_grid, self.last_wall_clearance)
         start = self._nearest_free_start(planner, raw_grid, self.world_to_grid(*position))
 
         if start is None:

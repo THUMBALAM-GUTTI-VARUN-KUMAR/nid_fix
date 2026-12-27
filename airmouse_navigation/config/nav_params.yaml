@@ -1,8 +1,8 @@
 obstacle_avoidance_node:
   ros__parameters:
-    stop_distance: 0.36
-    slow_distance: 0.78
-    lane_half_width: 0.24
+    stop_distance: 0.28
+    slow_distance: 0.62
+    lane_half_width: 0.20
     self_filter_range: 0.18
     cruise_speed: 0.28
     turn_rate: 0.45
@@ -37,7 +37,7 @@ mission_manager_node:
 
 path_planning_node:
   ros__parameters:
-    inflation_radius: 0.22
+    inflation_radius: 0.20
     planning_period: 1.0
     occupied_threshold: 50
     flight_altitude: 1.25
