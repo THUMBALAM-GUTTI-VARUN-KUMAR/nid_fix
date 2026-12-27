@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Converts /next_waypoint into body-frame velocity commands with rotate-first cornering."""
 import math
+import time
 import rclpy
 from rclpy.node import Node
 from rclpy.time import Time
@@ -22,7 +23,7 @@ class WaypointFollowerNode(Node):
         self.declare_parameter('kp_yaw', 1.1)
         self.declare_parameter('max_yaw_rate', 0.45)
         self.declare_parameter('turn_align_rad', 0.38)
-        self.declare_parameter('waypoint_timeout', 3.0)
+        self.declare_parameter('waypoint_timeout', 6.0)
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('map_frame', 'map')
 
@@ -37,6 +38,7 @@ class WaypointFollowerNode(Node):
 
         self.mission_state = 'INIT'
         self.planner_status = 'IDLE'
+        self.failsafe_status = 'NOMINAL'
         self.waypoint = None
         self.wp_time = None
 
@@ -45,6 +47,7 @@ class WaypointFollowerNode(Node):
 
         self.create_subscription(String, '/airmouse/mission_state', self.on_mission, 10)
         self.create_subscription(String, '/planner_status', self.on_planner_status, 10)
+        self.create_subscription(String, '/airmouse/failsafe_status', self.on_failsafe, 10)
         self.create_subscription(PoseStamped, '/next_waypoint', self.on_waypoint, 10)
 
         self.cmd_pub = self.create_publisher(Twist, '/airmouse/cmd_vel_nav', 10)
@@ -52,13 +55,16 @@ class WaypointFollowerNode(Node):
         self.get_logger().info('Waypoint follower started (rotate-first corner alignment active)')
 
     def _now(self) -> float:
-        return self.get_clock().now().nanoseconds * 1e-9
+        return time.monotonic()
 
     def on_mission(self, msg: String):
         self.mission_state = msg.data.strip().upper()
 
     def on_planner_status(self, msg: String):
         self.planner_status = msg.data.strip().upper()
+
+    def on_failsafe(self, msg: String):
+        self.failsafe_status = msg.data.strip().upper()
 
     def on_waypoint(self, msg: PoseStamped):
         self.waypoint = msg
@@ -75,6 +81,9 @@ class WaypointFollowerNode(Node):
             and (self._now() - self.wp_time) <= self.wp_timeout
         )
 
+        if self.failsafe_status == 'ODOM_STALE_HOVER':
+            self.cmd_pub.publish(cmd)
+            return
         if self.planner_status == 'WAITING_FOR_MAP':
             cmd.angular.z = 0.20
             self.cmd_pub.publish(cmd)

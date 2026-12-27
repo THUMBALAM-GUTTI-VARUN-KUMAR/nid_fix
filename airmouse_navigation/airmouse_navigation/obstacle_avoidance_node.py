@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Safety filter with smooth damped corridor centering, 360-deg guard shield, and forward lane check."""
 import math
+import time
 import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
@@ -61,7 +62,7 @@ class ObstacleAvoidanceNode(Node):
         self.min_valid = p('self_filter_range', 0.18)
         self.max_speed = p('cruise_speed', 0.25)
         self.turn_rate = p('turn_rate', 0.40)
-        self.timeout = p('data_timeout', 0.5)
+        self.timeout = p('data_timeout', 1.5)
         self.lidar_yaw = p('lidar_yaw_offset', 0.0)
         self.use_geofence = bool(p('use_arena_geofence', True))
         self.arena_min_x = float(p('arena_min_x', -0.45))
@@ -83,7 +84,7 @@ class ObstacleAvoidanceNode(Node):
         self.create_subscription(
             LaserScan, p('scan_topic', '/scan'), self.on_scan, qos_profile_sensor_data)
         self.create_subscription(
-            Odometry, p('odom_topic', '/odom'), self.on_odom, qos_profile_sensor_data)
+            Odometry, p('odom_topic', '/odom'), self.on_odom, 10)
         self.create_subscription(
             String, '/airmouse/mission_state', self.on_mission_state, 10)
         self.create_subscription(
@@ -99,7 +100,7 @@ class ObstacleAvoidanceNode(Node):
         )
 
     def now(self):
-        return self.get_clock().now().nanoseconds / 1e9
+        return time.monotonic()
 
     def on_scan(self, msg):
         self.points = scan_to_points(

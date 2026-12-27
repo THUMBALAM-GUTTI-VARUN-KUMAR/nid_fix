@@ -6,7 +6,7 @@ obstacle_avoidance_node:
     self_filter_range: 0.18
     cruise_speed: 0.28
     turn_rate: 0.45
-    data_timeout: 0.5
+    data_timeout: 1.5
     lidar_yaw_offset: 0.0
     scan_topic: /scan
     odom_topic: /odom
@@ -29,7 +29,8 @@ mission_manager_node:
     return_time_limit: 300.0
     land_time_limit: 20.0
     home_radius: 0.20
-    odom_timeout: 1.0
+    odom_timeout: 3.5
+    odom_land_timeout: 8.0
     odom_topic: /odom
     comm_loss_timeout: 15.0
     enable_comm_loss_failsafe: true
@@ -38,7 +39,7 @@ mission_manager_node:
 path_planning_node:
   ros__parameters:
     inflation_radius: 0.16
-    planning_period: 1.0
+    planning_period: 0.5
     occupied_threshold: 50
     flight_altitude: 1.25
     base_frame: "base_link"

@@ -7,12 +7,12 @@ It sends velocity ONLY during TAKEOFF and LAND; the path planner sends
 velocity during EXPLORE and RETURN_EXIT.
 """
 import math
+import time
 
 import rclpy
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Bool, Int32, String
 
 
@@ -32,7 +32,8 @@ class MissionManagerNode(Node):
         self.return_limit = p('return_time_limit', 180.0)
         self.land_limit = p('land_time_limit', 20.0)
         self.home_radius = p('home_radius', 0.20)
-        self.timeout = p('odom_timeout', 1.0)
+        self.timeout = float(p('odom_timeout', 3.5))
+        self.odom_land_timeout = float(p('odom_land_timeout', 8.0))
         self.comm_loss_timeout = float(p('comm_loss_timeout', 15.0))
         self.enable_comm_loss_failsafe = bool(p('enable_comm_loss_failsafe', True))
         self.geofence_breach_timeout = float(p('geofence_breach_timeout', 2.0))
@@ -41,7 +42,8 @@ class MissionManagerNode(Node):
         self.state_since = None
         self.position = None  # (x, y, z), z is UP
         self.home = None
-        self.odom_time = None
+        self.odom_wall_time = None
+        self.odom_stale_hover = False
         self.start = False
         self.abort = False
         self.recall = False
@@ -57,7 +59,7 @@ class MissionManagerNode(Node):
 
         self.create_subscription(
             Odometry, p('odom_topic', '/airmouse/odom'),
-            self.on_odom, qos_profile_sensor_data)
+            self.on_odom, 10)
         self.create_subscription(Bool, '/airmouse/start', self.on_start, 10)
         self.create_subscription(Bool, '/airmouse/abort', self.on_abort, 10)
         self.create_subscription(Bool, '/airmouse/recall', self.on_recall, 10)
@@ -85,7 +87,12 @@ class MissionManagerNode(Node):
     def on_odom(self, msg):
         pos = msg.pose.pose.position
         self.position = (pos.x, pos.y, pos.z)
-        self.odom_time = self.now()
+        self.odom_wall_time = time.monotonic()
+        if self.odom_stale_hover:
+            self.odom_stale_hover = False
+            if self.failsafe_status == 'ODOM_STALE_HOVER':
+                self.failsafe_status = 'NOMINAL'
+            self.get_logger().info('Odometry stream recovered — resuming mission')
 
     def on_start(self, msg):
         # Only accepted while waiting, so an early or repeated press is harmless
@@ -110,7 +117,7 @@ class MissionManagerNode(Node):
                 self.failsafe_status = 'LOW_BATTERY'
 
     def on_gcs_link(self, msg):
-        now = self.now()
+        now_w = time.monotonic()
         if msg.data:
             self.gcs_link_seen = True
             self.gcs_link_ok = True
@@ -121,13 +128,13 @@ class MissionManagerNode(Node):
             if self.gcs_link_seen:
                 self.gcs_link_ok = False
                 if self.gcs_lost_since is None:
-                    self.gcs_lost_since = now
+                    self.gcs_lost_since = now_w
 
     def on_geofence_breach(self, msg):
-        now = self.now()
+        now_w = time.monotonic()
         if msg.data:
             if self.geofence_breach_since is None:
-                self.geofence_breach_since = now
+                self.geofence_breach_since = now_w
         else:
             self.geofence_breach_since = None
 
@@ -146,7 +153,10 @@ class MissionManagerNode(Node):
         if self.state_since is None:
             self.state_since = self.now()
         elapsed = self.now() - self.state_since
-        odom_ok = self.odom_time is not None and self.now() - self.odom_time <= self.timeout
+        now_w = time.monotonic()
+        odom_age = (now_w - self.odom_wall_time) if self.odom_wall_time is not None else float('inf')
+        odom_ok = odom_age <= self.timeout
+        odom_dead = odom_age > self.odom_land_timeout
         flying = self.state in ('TAKEOFF', 'EXPLORE', 'RETURN_EXIT')
         height = (self.position[2] - self.home[2]) if (self.home is not None and self.position is not None) else 0.0
 
@@ -155,11 +165,11 @@ class MissionManagerNode(Node):
             and self.gcs_link_seen
             and not self.gcs_link_ok
             and self.gcs_lost_since is not None
-            and (self.now() - self.gcs_lost_since) >= self.comm_loss_timeout
+            and (now_w - self.gcs_lost_since) >= self.comm_loss_timeout
         )
         geofence_persisted = (
             self.geofence_breach_since is not None
-            and (self.now() - self.geofence_breach_since) >= self.geofence_breach_timeout
+            and (now_w - self.geofence_breach_since) >= self.geofence_breach_timeout
         )
 
         # Emergencies are checked first
@@ -167,10 +177,23 @@ class MissionManagerNode(Node):
             self.failsafe_status = 'EMERGENCY_STOP'
             self.land_now_pub.publish(Bool(data=True))
             self.change('LAND', 'emergency stop / abort requested')
-        elif flying and not odom_ok:
+        elif flying and odom_dead:
             self.failsafe_status = 'ODOM_LOST'
             self.land_now_pub.publish(Bool(data=True))
-            self.change('LAND', 'position data lost')
+            self.change('LAND', f'position data lost for {odom_age:.1f}s')
+        elif flying and not odom_ok:
+            # Brief transient odom gap (e.g. SLAM spike) -> hold hover safely and auto-resume!
+            if not self.odom_stale_hover:
+                self.odom_stale_hover = True
+                if self.failsafe_status == 'NOMINAL':
+                    self.failsafe_status = 'ODOM_STALE_HOVER'
+                self.get_logger().warn(
+                    f'Transient odometry gap ({odom_age:.1f}s) — holding hover until stream recovers'
+                )
+            self.state_pub.publish(String(data=self.state))
+            self.failsafe_pub.publish(String(data=self.failsafe_status))
+            self.cmd_pub.publish(Twist())
+            return
 
         elif self.state == 'INIT':
             if self.start and odom_ok and not self.low_battery and not self.abort:
