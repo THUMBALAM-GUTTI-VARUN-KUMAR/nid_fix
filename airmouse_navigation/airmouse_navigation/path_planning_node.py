@@ -100,7 +100,7 @@ class PathPlanningNode(Node):
         self.declare_parameter('goal_reached_radius', 0.45)
         self.declare_parameter('blacklist_radius', 1.20)
         self.declare_parameter('min_frontier_cells', 8)
-        self.declare_parameter('goal_timeout', 15.0)
+        self.declare_parameter('goal_timeout', 25.0)
         self.declare_parameter('blacklist_duration', 180.0)
         self.declare_parameter('use_arena_geofence', True)
         self.declare_parameter('arena_min_x', -0.45)
@@ -380,8 +380,11 @@ class PathPlanningNode(Node):
             self.blacklist.append((self.goal_world, now + duration))
         self.goal_world = None
 
+    def _now(self):
+        return self.get_clock().now().nanoseconds / 1e9
+
     def select_exploration_path(self, planner, start, position, frontiers):
-        now = time.monotonic()
+        now = self._now()
         self.visited_cells.add(self._visited_key(*position))
         self.blacklist = [(p, exp) for p, exp in self.blacklist if exp > now]
         reached_radius = float(self.get_parameter('goal_reached_radius').value)
@@ -485,7 +488,7 @@ class PathPlanningNode(Node):
             if len(path) > 1:
                 self.goal_world = self.grid_to_world(*goal)
                 self.goal_best_distance = math.dist(position, self.goal_world)
-                self.goal_progress_time = time.monotonic()
+                self.goal_progress_time = self._now()
                 self.get_logger().info(f'New room exploration goal: {self.goal_world}')
                 return path
         return []
