@@ -37,7 +37,7 @@ mission_manager_node:
 
 path_planning_node:
   ros__parameters:
-    inflation_radius: 0.20
+    inflation_radius: 0.16
     planning_period: 1.0
     occupied_threshold: 50
     flight_altitude: 1.25

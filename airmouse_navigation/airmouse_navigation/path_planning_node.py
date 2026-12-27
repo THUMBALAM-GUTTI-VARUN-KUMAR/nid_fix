@@ -99,7 +99,7 @@ class PathPlanningNode(Node):
         self.declare_parameter('min_goal_distance', 0.80)
         self.declare_parameter('goal_reached_radius', 0.45)
         self.declare_parameter('blacklist_radius', 1.20)
-        self.declare_parameter('min_frontier_cells', 8)
+        self.declare_parameter('min_frontier_cells', 4)
         self.declare_parameter('goal_timeout', 25.0)
         self.declare_parameter('blacklist_duration', 180.0)
         self.declare_parameter('use_arena_geofence', True)
@@ -251,7 +251,26 @@ class PathPlanningNode(Node):
     def _visited_key(self, wx, wy):
         return (int(math.floor(wx / 0.75)), int(math.floor(wy / 0.75)))
 
-    def find_frontiers(self, raw_grid, safe_grid):
+    def _reachable_mask(self, safe_grid, start):
+        h, w = safe_grid.shape
+        mask = np.zeros((h, w), dtype=bool)
+        if start is None:
+            return safe_grid == 0
+        sx, sy = start
+        if not (0 <= sx < w and 0 <= sy < h and safe_grid[sy, sx] == 0):
+            return mask
+        q = collections.deque([(sx, sy)])
+        mask[sy, sx] = True
+        while q:
+            cx, cy = q.popleft()
+            for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < w and 0 <= ny < h and not mask[ny, nx] and safe_grid[ny, nx] == 0:
+                    mask[ny, nx] = True
+                    q.append((nx, ny))
+        return mask
+
+    def find_frontiers(self, raw_grid, safe_grid, start=None):
         unknown = raw_grid == -1
         adjacent = np.zeros_like(unknown)
         adjacent[1:, :] |= unknown[:-1, :]
@@ -262,13 +281,32 @@ class PathPlanningNode(Node):
         if not np.any(frontier):
             return []
 
+        reachable = self._reachable_mask(safe_grid, start)
+        if not np.any(reachable):
+            return []
+
         h, w = frontier.shape
         fys, fxs = np.where(frontier)
-        frontier_set = set(zip(fxs.tolist(), fys.tolist()))
+        # Keep only frontier pixels strictly inside the arena (prevents outside-portal pixels luring drone back)
+        min_x = float(self.get_parameter('arena_min_x').value)
+        max_x = float(self.get_parameter('arena_max_x').value)
+        min_y = float(self.get_parameter('arena_min_y').value)
+        max_y = float(self.get_parameter('arena_max_y').value)
+        use_geo = bool(self.get_parameter('use_arena_geofence').value)
+        frontier_set = set()
+        for fx, fy in zip(fxs.tolist(), fys.tolist()):
+            if use_geo:
+                wx, wy = self.grid_to_world(fx, fy)
+                if not (min_x <= wx <= max_x and (min_y + 0.15) <= wy <= max_y):
+                    continue
+            frontier_set.add((fx, fy))
+        if not frontier_set:
+            return []
+
         seen = set()
         min_cells = int(self.get_parameter('min_frontier_cells').value)
         resolution = self.map_msg.info.resolution
-        search_r = max(4, int(math.ceil((self.get_parameter('inflation_radius').value + 0.25) / resolution)))
+        search_r = max(5, int(math.ceil((float(self.get_parameter('inflation_radius').value) + 0.35) / resolution)))
 
         targets = {}
         for pt in frontier_set:
@@ -290,27 +328,23 @@ class PathPlanningNode(Node):
                             q.append(nb)
             if len(comp) < min_cells:
                 continue
-            # Sample 1 anchor for small clusters, up to 3 anchors along wide clusters so all branches are explored
+
+            # Sample candidate anchors evenly across the cluster and snap ONLY to guaranteed-reachable cells
             comp_sorted = sorted(comp, key=lambda p: (p[0], p[1]))
-            if len(comp_sorted) >= 24:
-                anchors = [
-                    comp_sorted[len(comp_sorted) // 4],
-                    comp_sorted[len(comp_sorted) // 2],
-                    comp_sorted[(3 * len(comp_sorted)) // 4],
-                ]
-            else:
-                mx = sum(p[0] for p in comp) / len(comp)
-                my = sum(p[1] for p in comp) / len(comp)
-                anchors = [min(comp, key=lambda p: (p[0] - mx) ** 2 + (p[1] - my) ** 2)]
+            step = max(1, len(comp_sorted) // 6)
+            anchors = comp_sorted[::step]
+            if comp_sorted[-1] not in anchors:
+                anchors.append(comp_sorted[-1])
 
             for ix, iy in anchors:
-                # Snap frontier anchor to the nearest safe cell inside the arena
                 best_cell = None
                 best_d2 = float('inf')
                 y0, y1 = max(0, iy - search_r), min(h - 1, iy + search_r)
                 x0, x1 = max(0, ix - search_r), min(w - 1, ix + search_r)
-                sub_safe = safe_grid[y0:y1 + 1, x0:x1 + 1] == 0
-                sys_idx, sxs_idx = np.where(sub_safe)
+                sub_reach = reachable[y0:y1 + 1, x0:x1 + 1]
+                if not np.any(sub_reach):
+                    continue
+                sys_idx, sxs_idx = np.where(sub_reach)
                 for dy_i, dx_i in zip(sys_idx.tolist(), sxs_idx.tolist()):
                     gx, gy = x0 + dx_i, y0 + dy_i
                     d2 = (gx - ix) ** 2 + (gy - iy) ** 2
@@ -637,7 +671,7 @@ class PathPlanningNode(Node):
             self.publish_path(path)
             self.publish_status('RETURNING_TO_EXIT')
         elif self.mission_state == 'EXPLORE':
-            frontiers = self.find_frontiers(raw_grid, safe_grid)
+            frontiers = self.find_frontiers(raw_grid, safe_grid, start)
             path = self.select_exploration_path(planner, start, position, frontiers)
             if not path:
                 path = self._room_waypoints(start, planner, raw_grid, position)
