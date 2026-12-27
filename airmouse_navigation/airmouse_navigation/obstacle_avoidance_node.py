@@ -56,12 +56,12 @@ class ObstacleAvoidanceNode(Node):
         def p(name, default):
             return self.declare_parameter(name, default).value
 
-        self.stop_distance = p('stop_distance', 0.60)
-        self.slow_distance = p('slow_distance', 1.15)
-        self.half_width = p('lane_half_width', 0.34)
+        self.stop_distance = p('stop_distance', 0.25)
+        self.slow_distance = p('slow_distance', 0.65)
+        self.half_width = p('lane_half_width', 0.19)
         self.min_valid = p('self_filter_range', 0.18)
-        self.max_speed = p('cruise_speed', 0.25)
-        self.turn_rate = p('turn_rate', 0.40)
+        self.max_speed = p('cruise_speed', 0.50)
+        self.turn_rate = p('turn_rate', 0.85)
         self.timeout = p('data_timeout', 1.5)
         self.lidar_yaw = p('lidar_yaw_offset', 0.0)
         self.use_geofence = bool(p('use_arena_geofence', True))
@@ -150,11 +150,12 @@ class ObstacleAvoidanceNode(Node):
         wvy = out.linear.x * s + out.linear.y * c
 
         m = self.geofence_margin
+        b_tol = 0.15
         if px <= self.arena_min_x + m:
             if wvx < 0.0:
                 wvx = 0.0
                 clamped = True
-            if px < self.arena_min_x:
+            if px < self.arena_min_x - b_tol:
                 wvx = max(wvx, 0.25)
                 clamped = True
                 breached = True
@@ -162,7 +163,7 @@ class ObstacleAvoidanceNode(Node):
             if wvx > 0.0:
                 wvx = 0.0
                 clamped = True
-            if px > self.arena_max_x:
+            if px > self.arena_max_x + b_tol:
                 wvx = min(wvx, -0.25)
                 clamped = True
                 breached = True
@@ -171,7 +172,7 @@ class ObstacleAvoidanceNode(Node):
             if wvy < 0.0:
                 wvy = 0.0
                 clamped = True
-            if py < self.arena_min_y:
+            if py < self.arena_min_y - b_tol:
                 wvy = max(wvy, 0.25)
                 clamped = True
                 breached = True
@@ -179,7 +180,7 @@ class ObstacleAvoidanceNode(Node):
             if wvy > 0.0:
                 wvy = 0.0
                 clamped = True
-            if py > self.arena_max_y:
+            if py > self.arena_max_y + b_tol:
                 wvy = min(wvy, -0.25)
                 clamped = True
                 breached = True
@@ -216,15 +217,16 @@ class ObstacleAvoidanceNode(Node):
         speed = math.hypot(vx, vy)
         out.angular.z = self.cmd.angular.z
 
-        # 1. 360-deg prop-guard repulsion if any wall or pillar comes closer than 0.28 m (safe for 1.0 m corridors)
+        # 1. 360-deg prop-guard repulsion (0.29 m > stop_distance 0.25 m -> eliminates stop/guard dead zone!)
         closest_pt = min(self.points, key=lambda pt: pt[0] ** 2 + pt[1] ** 2)
         closest_d = math.hypot(closest_pt[0], closest_pt[1])
+        guard_r = max(0.29, self.stop_distance + 0.04)
         guard_vx, guard_vy = 0.0, 0.0
         obs_nx, obs_ny = 0.0, 0.0
-        if 1e-3 < closest_d < 0.28:
+        if 1e-3 < closest_d < guard_r:
             obs_nx = closest_pt[0] / closest_d
             obs_ny = closest_pt[1] / closest_d
-            push = min(0.26, (0.28 - closest_d) * 1.8)
+            push = min(0.26, (guard_r - closest_d) * 2.2)
             guard_vx = -obs_nx * push
             guard_vy = -obs_ny * push
 
@@ -232,23 +234,23 @@ class ObstacleAvoidanceNode(Node):
             self.turn_dir = 0.0
             out.linear.x = guard_vx
             out.linear.y = guard_vy
-            return 'GUARD_REPEL' if closest_d < 0.28 else 'CLEAR'
+            return 'GUARD_REPEL' if closest_d < guard_r else 'CLEAR'
 
-        # 2. Smooth damped corridor centering (balance left vs right wall inside 1.0 m passages)
-        left_d = [abs(y) for x, y in self.points if 0.16 < y < 0.65 and -0.15 < x < 0.45]
-        right_d = [abs(y) for x, y in self.points if -0.65 < y < -0.16 and -0.15 < x < 0.45]
+        # 2. Smooth damped corridor centering (works across full 0.94 m corridor even when offset 0.30 / 0.64)
+        left_d = [abs(y) for x, y in self.points if 0.16 < y < 0.75 and -0.15 < x < 0.45]
+        right_d = [abs(y) for x, y in self.points if -0.75 < y < -0.16 and -0.15 < x < 0.45]
         left_min = min(left_d) if left_d else math.inf
         right_min = min(right_d) if right_d else math.inf
 
         nudge_y = 0.0
-        if left_min < 0.62 and right_min < 0.62:
+        if left_min < 0.72 and right_min < 0.72:
             err = left_min - right_min  # >0 means closer to right wall -> nudge left (+y)
             if abs(err) > 0.03:
-                nudge_y = max(-0.10, min(0.10, 0.45 * err))
-        elif left_min < 0.30:
-            nudge_y = -min(0.14, (0.30 - left_min) * 0.9)
-        elif right_min < 0.30:
-            nudge_y = min(0.14, (0.30 - right_min) * 0.9)
+                nudge_y = max(-0.14, min(0.14, 0.50 * err))
+        elif left_min < 0.34:
+            nudge_y = -min(0.16, (0.34 - left_min) * 0.95)
+        elif right_min < 0.34:
+            nudge_y = min(0.16, (0.34 - right_min) * 0.95)
 
         # 3. Forward lane speed scaling
         dist = distance_ahead(self.points, vx, vy, self.half_width)
@@ -257,8 +259,8 @@ class ObstacleAvoidanceNode(Node):
         cmd_vx = vx * limit * scale
         cmd_vy = vy * limit * scale + nudge_y
 
-        # Remove velocity component pushing further toward a close (<0.27 m) obstacle
-        if 1e-3 < closest_d < 0.27:
+        # Remove velocity component pushing further toward a close obstacle
+        if 1e-3 < closest_d < guard_r:
             into_obs = cmd_vx * obs_nx + cmd_vy * obs_ny
             if into_obs > 0.0:
                 cmd_vx -= into_obs * obs_nx
@@ -268,6 +270,10 @@ class ObstacleAvoidanceNode(Node):
         out.linear.y = max(-self.max_speed, min(self.max_speed, cmd_vy + guard_vy))
 
         if scale == 0.0:
+            # Never stay glued at stop_distance: add gentle push away from closest wall
+            if closest_d >= guard_r and closest_d < self.stop_distance + 0.10:
+                out.linear.x = max(-self.max_speed, min(self.max_speed, out.linear.x - (closest_pt[0] / closest_d) * 0.12))
+                out.linear.y = max(-self.max_speed, min(self.max_speed, out.linear.y - (closest_pt[1] / closest_d) * 0.12))
             if vx > 0.0 and abs(self.cmd.angular.z) < 0.05:
                 if self.turn_dir == 0.0:
                     self.turn_dir = freer_side(self.points)
@@ -275,7 +281,7 @@ class ObstacleAvoidanceNode(Node):
             return 'BLOCKED'
 
         self.turn_dir = 0.0
-        if closest_d < 0.27:
+        if closest_d < guard_r - 0.01:
             return 'GUARD_REPEL'
         return 'SLOW' if scale < 1.0 else 'CLEAR'
 

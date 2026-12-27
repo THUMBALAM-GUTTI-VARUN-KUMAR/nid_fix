@@ -1,6 +1,6 @@
 # ROS 2 Jazzy slam_toolbox — Online Async 2D Occupancy Grid Mapping
-# Target hardware: Raspberry Pi 4B (4-core ARM Cortex-A72, 4 GB RAM)
-# LiDAR: LD19 360-degree, 12m range, ~10 Hz
+# Target hardware: Raspberry Pi 4B (4-core ARM Cortex-A72, 4 GB RAM) & WSL2 Sim
+# LiDAR: LD19 360-degree, 12m range, 6–10 Hz
 # Resolution: 5 cm (competition blueprint requirement)
 #
 # Node name in full_mission.launch.py: slam_toolbox
@@ -37,7 +37,7 @@ slam_toolbox:
     use_scan_barycenter: true
 
     # ── Scan Processing Rate ──────────────────────────────────────────────────
-    throttle_scans: 2
+    throttle_scans: 1
     minimum_time_interval: 0.15
 
     # ── Map Resolution ────────────────────────────────────────────────────────
@@ -48,15 +48,15 @@ slam_toolbox:
     min_laser_range: 0.15
 
     # ── TF & Update Timing ────────────────────────────────────────────────────
-    transform_publish_period: 0.02
+    transform_publish_period: 0.05
     restamp_tf: false
     transform_timeout: 0.50
     tf_buffer_duration: 30.0
     enable_interactive_mode: false
 
     # ── Motion Gating & Scan Buffer ───────────────────────────────────────────
-    minimum_travel_distance: 0.25
-    minimum_travel_heading: 0.25
+    minimum_travel_distance: 0.20
+    minimum_travel_heading: 0.20
     check_min_dist_and_heading_precisely: false
 
     # ── Memory Management ─────────────────────────────────────────────────────
@@ -66,31 +66,34 @@ slam_toolbox:
     map_update_interval: 1.0
 
     # ── Loop Closure ──────────────────────────────────────────────────────────
-    do_loop_closing: true
+    # Disabled for uniform 1.0 m rectilinear mazes where identical corridors cause false 2 m snaps
+    do_loop_closing: false
 
-    # ── Scan Matcher Correlation Settings ─────────────────────────────────────
+    # ── Scan Matcher Correlation Settings (karto_sdk safe bounds) ─────────────
     correlation_search_space_dimension: 0.5
     correlation_search_space_resolution: 0.01
     correlation_search_space_smear_deviation: 0.1
+    distance_variance_penalty: 0.5
+    angle_variance_penalty: 1.0
 
-    # ── Loop Closure Search ───────────────────────────────────────────────────
-    loop_search_space_dimension: 8.0
+    # ── Loop Closure Search (tighter to prevent CPU spikes & false 1m matches)
+    loop_search_space_dimension: 4.0
     loop_search_space_resolution: 0.05
     loop_search_space_smear_deviation: 0.03
 
     # ── Scan Buffer ───────────────────────────────────────────────────────────
-    scan_buffer_size: 20
+    scan_buffer_size: 15
     scan_buffer_maximum_scan_distance: 12.0
 
     # ── Scan Matching Thresholds ──────────────────────────────────────────────
-    link_match_minimum_response_fine: 0.1
+    link_match_minimum_response_fine: 0.15
     link_scan_maximum_distance: 1.5
 
-    # ── Loop Closure Thresholds ───────────────────────────────────────────────
-    loop_match_minimum_chain_size: 10
-    loop_match_maximum_variance_coarse: 3.0
-    loop_match_minimum_response_coarse: 0.35
-    loop_match_minimum_response_fine: 0.45
+    # ── Loop Closure Thresholds (strict to prevent warping identical 1m halls)
+    loop_match_minimum_chain_size: 12
+    loop_match_maximum_variance_coarse: 2.5
+    loop_match_minimum_response_coarse: 0.55
+    loop_match_minimum_response_fine: 0.65
 
     # ── Debug ─────────────────────────────────────────────────────────────────
     debug_logging: false

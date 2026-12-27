@@ -58,7 +58,7 @@ class MissionManagerNode(Node):
         self.failsafe_status = 'NOMINAL'
 
         self.create_subscription(
-            Odometry, p('odom_topic', '/airmouse/odom'),
+            Odometry, p('odom_topic', '/odom'),
             self.on_odom, 10)
         self.create_subscription(Bool, '/airmouse/start', self.on_start, 10)
         self.create_subscription(Bool, '/airmouse/abort', self.on_abort, 10)
@@ -119,10 +119,11 @@ class MissionManagerNode(Node):
     def on_gcs_link(self, msg):
         now_w = time.monotonic()
         if msg.data:
+            was_lost = not self.gcs_link_ok
             self.gcs_link_seen = True
             self.gcs_link_ok = True
             self.gcs_lost_since = None
-            if self.failsafe_status == 'COMM_LOSS_RTH':
+            if was_lost:
                 self.get_logger().info('GCS communication link recovered')
         else:
             if self.gcs_link_seen:
@@ -229,7 +230,7 @@ class MissionManagerNode(Node):
                 self.no_frontier_since = None
             no_frontier_held = (
                 self.no_frontier_since is not None
-                and (self.now() - self.no_frontier_since) >= 8.0
+                and (self.now() - self.no_frontier_since) >= 12.0
             )
             if self.low_battery:
                 self.failsafe_status = 'LOW_BATTERY'

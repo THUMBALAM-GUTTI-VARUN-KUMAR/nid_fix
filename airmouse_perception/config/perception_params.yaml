@@ -28,14 +28,16 @@ survivor_detection_node:
     input_topic: "/airmouse/camera/image"
     scan_topic: "/scan"
     count_topic: "/airmouse/survivor_count"
-    min_contour_area: 900.0
-    target_height_m: 0.65
+    min_contour_area: 700.0
+    target_height_m: 1.35
+    target_width_m: 0.36
     match_distance: 100.0
-    track_timeout: 2.0
+    track_timeout: 2.5
+    confirm_frames: 2
     camera_hfov: 1.35
-    max_detect_distance: 3.5
-    max_bearing_rad: 0.45
-    dedup_radius: 2.8
+    max_detect_distance: 2.8
+    max_bearing_rad: 0.52
+    dedup_radius: 2.4
     arena_origin_x: -0.5
     arena_origin_y: 0.6
     arena_grid_size: 15

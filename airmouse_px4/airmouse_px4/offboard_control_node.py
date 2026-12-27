@@ -24,10 +24,10 @@ class OffboardControlNode(Node):
 
         self.declare_parameter('setpoint_rate_hz', 20.0)
         self.declare_parameter('target_altitude_m', 1.25)
-        self.declare_parameter('max_horizontal_speed_mps', 0.45)
+        self.declare_parameter('max_horizontal_speed_mps', 0.60)
         self.declare_parameter('max_vertical_speed_mps', 0.50)
-        self.declare_parameter('max_yaw_rate_radps', 0.60)
-        self.declare_parameter('cmd_timeout_sec', 0.50)
+        self.declare_parameter('max_yaw_rate_radps', 1.00)
+        self.declare_parameter('cmd_timeout_sec', 1.00)
         self.declare_parameter('arm_delay_sec', 2.0)
         self.declare_parameter('auto_arm_and_offboard', True)
 
@@ -155,12 +155,15 @@ class OffboardControlNode(Node):
         now = self.get_clock().now()
         now_us = int(now.nanoseconds // 1000)
 
-        # Handle landing states cleanly
+        # Handle landing states cleanly (re-send NAV_LAND at 1 Hz while armed so UDP drop cannot stall landing)
         if self.mission_state in ('LAND', 'DONE'):
             if not self.land_sent:
                 self.land_sent = True
                 self.get_logger().info(f'Mission state {self.mission_state} -> commanding PX4 AUTO.LAND')
                 self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_NAV_LAND)
+            elif self.mission_state == 'LAND' and self.is_armed and (self.tick_count % max(1, int(self.rate_hz)) == 0):
+                self._send_vehicle_cmd(VehicleCommand.VEHICLE_CMD_NAV_LAND)
+            self.tick_count += 1
             return
 
         # 1. Stream Offboard heartbeat continuously (position altitude + horizontal velocity)
